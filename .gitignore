@@ -1,0 +1,17 @@
+# Only reviewable sources and documentation belong here.
+*
+!*/
+!.gitignore
+!README.md
+!NOTICE.md
+!docs/*.md
+!scripts/*.sh
+!examples/*.nft
+!examples/*.py
+!tests/*.py
+**/__pycache__/
+**/.env*
+**/.venv/
+**/.git/
+
+!LICENSE

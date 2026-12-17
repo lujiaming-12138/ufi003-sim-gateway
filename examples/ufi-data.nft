@@ -1,0 +1,19 @@
+table inet ufi_no_mobile_data {
+ chain egress {
+  type filter hook output priority -150; policy accept;
+  oifname "wwan*" counter drop
+  oifname "rmnet*" counter drop
+ }
+ chain transit {
+  type filter hook forward priority -150; policy accept;
+  oifname "wwan*" counter drop
+  iifname "wwan*" counter drop
+  oifname "rmnet*" counter drop
+  iifname "rmnet*" counter drop
+ }
+ chain ingress {
+  type filter hook input priority -150; policy accept;
+  iifname "wwan*" counter drop
+  iifname "rmnet*" counter drop
+ }
+}
