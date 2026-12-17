@@ -16,7 +16,16 @@ awk '/^[[:space:]]*(wwan|rmnet)[^:]*:/{n++;rx+=$2;tx+=$10}
 for unit in ModemManager nassimhub-agent ufi-oci ufi-data-block; do
  printf '%s ' "$unit"; systemctl is-active "$unit" 2>/dev/null || :
 done
-mmcli -m any -K 2>/dev/null | awk '$1=="modem.generic.state" || $1=="modem.3gpp.registration-state"{print $1,$3}'
+found=no
+for rp in /sys/class/remoteproc/remoteproc*; do
+ [ -r "$rp/name" ] || continue
+ [ "$(cat "$rp/name")" = 4080000.remoteproc ] || continue
+ printf 'modem processor %s ' "${rp##*/}"
+ cat "$rp/state" || echo unknown
+ found=yes
+done
+[ "$found" = yes ] || echo "modem processor unavailable"
+timeout 7 mmcli -m any -K 2>/dev/null | awk '$1=="modem.generic.state" || $1=="modem.3gpp.registration-state" || $1=="modem.3gpp.network-rejection-error" || $1=="modem.generic.signal-quality.recent"{print $1,$3}'
 q(){
  timeout 7 qmicli -p -d /dev/wwan0qmi0 "$1" 2>/dev/null || echo 'unavailable'
 }
@@ -24,5 +33,7 @@ q --wds-get-autoconnect-settings | awk '/Status:|unavailable/{print "auto-connec
 q --wds-get-packet-service-status | awk '/Connection status:|unavailable/{print "data",$0}'
 q --imsa-get-ims-registration-status | awk '/Status:|unavailable/{print "IMS",$0}'
 q --imsa-get-ims-services-status | awk '/SMS service/{kind="SMS"}/Voice service/{kind="voice"}/Status:/ && kind!=""{print kind,$0;kind=""}/^unavailable$/{print "IMS services unavailable"}'
+q --nas-get-system-info | awk '/LTE service:/{lte=1;next} /service:/{lte=0} lte && /Status:|Cell access:/ {print "LTE",$0} /^unavailable$/{print "LTE unavailable"}'
+q --nas-get-rf-band-info | awk '/Active Band Class:/{print;exit}'
 q --nas-get-signal-info | awk '/RSRQ:|RSRP:|SNR:|unavailable/{print}'
 if nft list table inet ufi_no_mobile_data >/dev/null 2>&1;then echo 'mobile data firewall table present';else echo 'mobile data firewall table not detected';fi
