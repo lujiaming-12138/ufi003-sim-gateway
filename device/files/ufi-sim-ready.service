@@ -1,0 +1,12 @@
+[Unit]
+Description=UFI003 boot-time slot recovery on confirmed error 37
+After=nassimhub-radio-resume.service rmtfs.service ModemManager.service NetworkManager.service
+ConditionPathExists=/usr/bin/qmicli
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/ufi-sim-ready
+TimeoutStartSec=100
+RemainAfterExit=yes
+[Install]
+WantedBy=multi-user.target

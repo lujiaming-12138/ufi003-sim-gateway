@@ -1,0 +1,9 @@
+[Unit]
+Description=Check for a missing SIM identity after boot
+[Timer]
+OnBootSec=110s
+OnBootSec=5min
+OnBootSec=12min
+AccuracySec=2s
+[Install]
+WantedBy=timers.target

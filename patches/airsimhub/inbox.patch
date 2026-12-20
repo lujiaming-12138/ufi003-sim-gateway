@@ -1,0 +1,343 @@
+--- a/node/agent/modembackend/msm8916/observer.go
++++ b/node/agent/modembackend/msm8916/observer.go
+@@ -14,9 +14,7 @@
+ // runMMCLI never activates a masked modem service. Checking systemd first is
+ // important: contacting the D-Bus name directly could otherwise start it.
+ func runMMCLI(ctx context.Context, arguments ...string) (string, error) {
+-	check, cancel := context.WithTimeout(ctx, 2*time.Second)
+-	defer cancel()
+-	if err := exec.CommandContext(check, "systemctl", "is-active", "--quiet", "ModemManager.service").Run(); err != nil {
++	if _, err := activeBus(ctx); err != nil {
+ 		return "", errors.New("ModemManager is not active")
+ 	}
+ 	query, stop := context.WithTimeout(ctx, 4*time.Second)
+--- /dev/null
++++ b/node/agent/modembackend/msm8916/perf_test.go
+@@ -0,0 +1,89 @@
++package msm8916
++
++import (
++	"context"
++	"github.com/godbus/dbus/v5"
++	"os"
++	"reflect"
++	"strings"
++	"testing"
++	"time"
++)
++
++func TestBusProperties(t *testing.T) {
++	p := map[string]dbus.Variant{}
++	for k, v := range map[string]any{"PduType": uint32(1), "State": uint32(3), "Storage": uint32(2), "Text": "你好\\n", "Number": "fixture", "Timestamp": ""} {
++		p[k] = dbus.MakeVariant(v)
++	}
++	f, text, e := busText(p)
++	if e != nil || text != "你好\\n" || f["sms.properties.state"] != "received" {
++		t.Fatal("mapping")
++	}
++	delete(p, "Text")
++	if _, _, e = busText(p); e == nil {
++		t.Fatal("incomplete")
++	}
++	objs := managedVoiceObjects{"/m": {modemIface: {}, modemIface + ".Voice": {"Calls": dbus.MakeVariant([]dbus.ObjectPath{})}}}
++	if !onlyIdleModem(objs) {
++		t.Fatal("idle")
++	}
++	objs["/m"][modemIface+".Voice"]["Calls"] = dbus.MakeVariant([]dbus.ObjectPath{"/c"})
++	if onlyIdleModem(objs) {
++		t.Fatal("missed call")
++	}
++}
++func TestLocalReadParity(t *testing.T) {
++	if os.Getenv("UFI_LOCAL_PARITY") != "yes" {
++		t.Skip()
++	}
++	ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
++	defer cancel()
++	b := New(Options{ReadOnly: true})
++	for i := 0; i < 3; i++ {
++		start := time.Now()
++		old, err := b.readSMSCLI(ctx)
++		if err != nil {
++			t.Fatal("legacy unavailable")
++		}
++		mid := time.Now()
++		fresh, e := b.readSMSBus(ctx)
++		if e != nil {
++			t.Fatalf("bus path failed: %T", e)
++		}
++		end := time.Now()
++		if !reflect.DeepEqual(old, fresh) {
++			var diffs []string
++			for j, m := range old {
++				if j >= len(fresh) {
++					break
++				}
++				a, b := reflect.ValueOf(m), reflect.ValueOf(fresh[j])
++				for k := 0; k < a.NumField(); k++ {
++					if !reflect.DeepEqual(a.Field(k).Interface(), b.Field(k).Interface()) {
++						diffs = append(diffs, a.Type().Field(k).Name)
++					}
++				}
++			}
++			t.Fatalf("different lengths %d %d, fields %s", len(old), len(fresh), strings.Join(diffs, ","))
++		}
++		t.Logf("equal=%d legacy=%s new=%s", len(fresh), mid.Sub(start), end.Sub(mid))
++	}
++}
++func TestPartialThenComplete(t *testing.T) {
++	p := map[string]dbus.Variant{}
++	if receiving(p) {
++		t.Fatal("missing state")
++	}
++	p["State"] = dbus.MakeVariant(uint32(2))
++	if !receiving(p) {
++		t.Fatal("must defer incomplete message")
++	}
++	p["State"] = dbus.MakeVariant(uint32(3))
++	if receiving(p) {
++		t.Fatal("completion not observed")
++	}
++	p["State"] = dbus.MakeVariant("2")
++	if receiving(p) {
++		t.Fatal("invalid state must fall back")
++	}
++}
+--- /dev/null
++++ b/node/agent/modembackend/msm8916/sms_bus_read.go
+@@ -0,0 +1,158 @@
++// SPDX-License-Identifier: AGPL-3.0-only
++package msm8916
++
++import (
++	"context"
++	"errors"
++	"github.com/godbus/dbus/v5"
++	"github.com/human-agent65535/nassimhub-node/proto"
++	"strings"
++)
++
++var errUncertainInbox = errors.New("use original inbox reader")
++
++const modemIface = "org.freedesktop.ModemManager1.Modem"
++const simIface = "org.freedesktop.ModemManager1.Sim"
++
++type busInbox struct {
++	c     *dbus.Conn
++	owner string
++	ctx   context.Context
++}
++
++func (r busInbox) get(path dbus.ObjectPath, iface string) (map[string]dbus.Variant, error) {
++	var p map[string]dbus.Variant
++	err := r.c.Object(r.owner, path).CallWithContext(r.ctx, "org.freedesktop.DBus.Properties.GetAll", dbus.FlagNoAutoStart, iface).Store(&p)
++	return p, err
++}
++func (r busInbox) identity(path dbus.ObjectPath) (dbus.ObjectPath, string, error) {
++	m, e := r.get(path, modemIface)
++	if e != nil {
++		return "", "", e
++	}
++	state, ok := m["State"].Value().(int32)
++	unlock, valid := m["UnlockRequired"].Value().(uint32)
++	sim, known := m["Sim"].Value().(dbus.ObjectPath)
++	if !ok || !valid || !known || !sim.IsValid() || sim == "/" || (unlock != 1 && unlock != 3) || (state != 6 && state != 8 && state != 11) {
++		return "", "", errUncertainInbox
++	}
++	p, e := r.get(sim, simIface)
++	if e != nil {
++		return "", "", e
++	}
++	id, ok := p["SimIdentifier"].Value().(string)
++	if !ok || id == "" {
++		return "", "", errUncertainInbox
++	}
++	return sim, id, nil
++}
++
++// MM_SMS_STATE_RECEIVING is a partial multipart message. Like the CLI
++// reader, leave it out until the modem reports a complete record.
++func receiving(p map[string]dbus.Variant) bool {
++	state, ok := p["State"].Value().(uint32)
++	return ok && state == 2
++}
++
++func busText(p map[string]dbus.Variant) (map[string]string, string, error) {
++	pdu, pok := p["PduType"].Value().(uint32)
++	state, sok := p["State"].Value().(uint32)
++	storage, kok := p["Storage"].Value().(uint32)
++	number, nok := p["Number"].Value().(string)
++	text, tok := p["Text"].Value().(string)
++	stamp, dok := p["Timestamp"].Value().(string)
++	if !pok || !sok || !kok || !nok || !tok || !dok {
++		return nil, "", errUncertainInbox
++	}
++	typ := map[uint32]string{1: "deliver", 2: "submit"}[pdu]
++	st := map[uint32]string{1: "stored", 3: "received", 4: "sending", 5: "sent"}[state]
++	slot := map[uint32]string{1: "sm", 2: "me", 3: "mt", 4: "sr", 5: "bm", 6: "ta"}[storage]
++	if typ == "" || st == "" || slot == "" {
++		return nil, "", errUncertainInbox
++	}
++	return map[string]string{"sms.properties.pdu-type": typ, "sms.properties.state": st, "sms.properties.storage": slot, "sms.properties.timestamp": stamp, "sms.content.number": number}, text, nil
++}
++
++// No cached SIM or message data. A changed bus owner or slot invalidates the whole read.
++func (b *Backend) readSMSBus(ctx context.Context) ([]proto.SMS, error) {
++	c, err := activeBus(ctx)
++	if err != nil {
++		return nil, err
++	}
++	owner := func() string {
++		var name string
++		if c.BusObject().CallWithContext(ctx, "org.freedesktop.DBus.GetNameOwner", dbus.FlagNoAutoStart, modemManagerService).Store(&name) != nil {
++			return ""
++		}
++		return name
++	}
++	r := busInbox{c, owner(), ctx}
++	if !strings.HasPrefix(r.owner, ":") {
++		return nil, errUncertainInbox
++	}
++	var objects managedVoiceObjects
++	if err = c.Object(r.owner, "/org/freedesktop/ModemManager1").CallWithContext(ctx, "org.freedesktop.DBus.ObjectManager.GetManagedObjects", dbus.FlagNoAutoStart).Store(&objects); err != nil {
++		return nil, err
++	}
++	var path dbus.ObjectPath
++	for k, v := range objects {
++		if _, ok := v[modemIface]; ok {
++			if path != "" {
++				return nil, errUncertainInbox
++			}
++			path = k
++		}
++	}
++	if path == "" {
++		return nil, errUncertainInbox
++	}
++	paths, ok := objects[path][messagingInterface]["Messages"].Value().([]dbus.ObjectPath)
++	if !ok || len(paths) > 128 {
++		return nil, errUncertainInbox
++	}
++	sim, id, err := r.identity(path)
++	if err != nil {
++		return nil, err
++	}
++	out := make([]proto.SMS, 0, len(paths))
++	first := make(map[smsDuplicateKey]string, len(paths))
++	for _, k := range paths {
++		if !validSMSPath(string(k)) {
++			return nil, errUncertainInbox
++		}
++		p, e := r.get(k, smsInterface)
++		if e != nil {
++			return nil, e
++		}
++		if receiving(p) {
++			continue
++		}
++		fields, text, e := busText(p)
++		if e != nil {
++			return nil, e
++		}
++		m, ok := smsFromProperties(string(k), id, fields)
++		if !ok {
++			return nil, errUncertainInbox
++		}
++		m.Text = strings.Trim(text, " ")
++		if m.Text == "--" || m.Text == "none" || m.Text == "unknown" {
++			return nil, errUncertainInbox
++		} // D-Bus returns the original UTF-8, not the escaped mmcli format.
++		slot := fields["sms.properties.storage"]
++		key := smsDuplicateKey{peer: m.Peer, text: m.Text, timestamp: fields["sms.properties.timestamp"], pduType: fields["sms.properties.pdu-type"]}
++		previous, seen := first[key]
++		if seen && ((slot == "sm" && previous == "me") || (slot == "me" && previous == "sm")) {
++			continue
++		}
++		if !seen {
++			first[key] = slot
++		}
++		out = append(out, m)
++	}
++	again, id2, err := r.identity(path)
++	if err != nil || sim != again || id != id2 || owner() != r.owner {
++		return nil, errUncertainInbox
++	}
++	return out, nil
++}
+--- a/node/agent/modembackend/msm8916/sms_readonly.go
++++ b/node/agent/modembackend/msm8916/sms_readonly.go
+@@ -16,6 +16,17 @@
+ // expose the same received PDU from both SIM (sm) and modem (me) storage; one
+ // logical message is returned for that exact cross-storage pair.
+ func (b *Backend) listReadOnlySMS(ctx context.Context) ([]proto.SMS, error) {
++	if b.options.Run == nil && b.options.RunBusctl == nil {
++		if items, err := b.readSMSBus(ctx); err == nil {
++			return items, nil
++		}
++		if ctx.Err() != nil {
++			return nil, ctx.Err()
++		}
++	}
++	return b.readSMSCLI(ctx)
++}
++func (b *Backend) readSMSCLI(ctx context.Context) ([]proto.SMS, error) {
+ 	list, err := b.run(ctx, "-K", "-L")
+ 	if err != nil {
+ 		return nil, proto.Unavailable("list_sms", "ModemManager is unavailable", err)
+--- a/node/agent/modembackend/msm8916/sms_write.go
++++ b/node/agent/modembackend/msm8916/sms_write.go
+@@ -38,6 +38,19 @@
+ func activeBus(ctx context.Context) (*dbus.Conn, error) {
+ 	check, cancel := context.WithTimeout(ctx, 2*time.Second)
+ 	defer cancel()
++	// Check the live unit over the shared system bus. No stale readiness cache,
++	// no activation of ModemManager. Keep the original check as a compatibility fallback.
++	conn, busErr := dbus.SystemBus()
++	if busErr == nil {
++		var active dbus.Variant
++		obj := conn.Object("org.freedesktop.systemd1", "/org/freedesktop/systemd1/unit/ModemManager_2eservice")
++		if err := obj.CallWithContext(check, "org.freedesktop.DBus.Properties.Get", dbus.FlagNoAutoStart, "org.freedesktop.systemd1.Unit", "ActiveState").Store(&active); err == nil {
++			if active.Value() == "active" {
++				return conn, nil
++			}
++			return nil, errors.New("ModemManager is inactive")
++		}
++	}
+ 	if err := exec.CommandContext(check, "systemctl", "is-active", "--quiet", "ModemManager.service").Run(); err != nil {
+ 		return nil, errors.New("ModemManager is inactive")
+ 	}
+--- a/node/agent/modembackend/msm8916/voice_dbus.go
++++ b/node/agent/modembackend/msm8916/voice_dbus.go
+@@ -23,6 +23,10 @@
+ 	err = conn.Object(modemManagerService, dbus.ObjectPath("/org/freedesktop/ModemManager1")).CallWithContext(ctx, "org.freedesktop.DBus.ObjectManager.GetManagedObjects", dbus.FlagNoAutoStart).Store(&objects)
+ 	if err != nil {
+ 		return nil, proto.Unavailable("list_calls", "cannot read modem call snapshot", err)
++	}
++	// Avoid the extra SIM lookup when a single voice modem has no calls.
++	if onlyIdleModem(objects) {
++		return []proto.Call{}, nil
+ 	}
+ 	// SIM objects are exported outside ObjectManager on the target MM version.
+ 	for _, interfaces := range objects {
+@@ -203,3 +207,21 @@
+ 		return proto.ModemOffline
+ 	}
+ }
++
++func onlyIdleModem(objects managedVoiceObjects) bool {
++	if len(objects) > 8192 {
++		return false
++	}
++	count := 0
++	for _, interfaces := range objects {
++		if _, ok := interfaces["org.freedesktop.ModemManager1.Modem"]; !ok {
++			continue
++		}
++		count++
++		paths, ok := interfaces["org.freedesktop.ModemManager1.Modem.Voice"]["Calls"].Value().([]dbus.ObjectPath)
++		if !ok || len(paths) != 0 {
++			return false
++		}
++	}
++	return count == 1
++}

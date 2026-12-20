@@ -1,0 +1,5 @@
+#!/bin/sh
+if [ "$*" = '-q -D hw:nassimhubufi003,0 -f S16_LE -r 16000 -c 1 -t raw' ]; then
+  set -- --period-size=800 --buffer-size=6400 --start-delay=400000 "$@"
+fi
+exec /usr/local/libexec/ufi-pcm/aplay "$@"

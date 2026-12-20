@@ -1,0 +1,5 @@
+#!/bin/sh
+if [ "$*" = '-q -D hw:nassimhubufi003,1 -f S16_LE -r 16000 -c 1 -t raw' ]; then
+  set -- --period-size=320 --buffer-size=2560 "$@"
+fi
+exec /usr/local/libexec/ufi-pcm/arecord "$@"

@@ -1,0 +1,25 @@
+[Unit]
+Description=UFI notification worker (%i)
+After=network-online.target
+Wants=network-online.target
+[Service]
+ExecStart=/usr/local/bin/ufi-notify %i
+Environment=GOMAXPROCS=1
+Environment=GOMEMLIMIT=16MiB
+DynamicUser=yes
+StateDirectory=ufi-notify-%i
+StateDirectoryMode=0700
+LoadCredential=config:/etc/ufi-notify/config.json
+LoadCredential=ca.pem:/etc/ufi-notify/ca.pem
+LoadCredential=key:/etc/ufi-notify/key
+UMask=0077
+Restart=on-failure
+RestartSec=15s
+ProtectSystem=strict
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectHome=yes
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+[Install]
+WantedBy=multi-user.target

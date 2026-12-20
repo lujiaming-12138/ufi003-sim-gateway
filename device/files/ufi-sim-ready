@@ -1,0 +1,83 @@
+#!/bin/sh
+# One recovery per boot when USIM 1 is ready but the older DMS PIN API is stuck.
+set -eu
+export LC_ALL=C
+q() { /usr/bin/qmicli -p -d /dev/wwan0qmi0 "$@"; }
+recoverable() {
+  state=$(q --dms-get-operating-mode 2>/dev/null) || return 1
+  case "$state" in
+    *"Mode: 'offline'"*) return 0 ;;
+    *"Mode: 'online'"*) mmcli -m any -K 2>/dev/null |grep -Eq 'generic.state-failed-reason[[:space:]]+: sim-missing' ;;
+    *) return 1 ;;
+  esac
+}
+slot_ready() {
+  q --uim-get-card-status 2>/dev/null | awk '
+    /Primary GW:.*slot .1., application .1./ {primary=1}
+    /^Slot \[1\]/ {slot=1}
+    /^Slot \[2\]/ {slot=0}
+    slot && /Card state: .present./ {card=1}
+    slot && /Application type:[[:space:]]+.usim/ {sim=1}
+    slot && sim && /Application state: .ready./ {ready=1}
+    END {exit !(primary && card && sim && ready)}'
+}
+pin_stuck() {
+  result=$(q --dms-uim-get-pin-status 2>&1) && return 1
+  case "$result" in *"error (37): 'UimUninitialized'"*) return 0;; *) return 1;; esac
+}
+# Kernel probe order may assign the WLAN core to remoteproc0.
+tr '\000' '\n' </proc/device-tree/compatible | grep -qx thwc,ufi003 || exit 0
+radio=
+for path in /sys/class/remoteproc/remoteproc*; do
+  [ -r "$path/name" ] || continue
+  [ "$(cat "$path/name")" = 4080000.remoteproc ] || continue
+  radio=$path
+  break
+done
+[ -n "$radio" ] && [ "$(cat "$radio/state")" = running ] || exit 0
+echo "Using modem processor ${radio##*/}."
+test ! -f /run/ufi-sim-retried || exit 0
+# Wait for ModemManager to finish probing before inspecting slot state.
+i=0
+until mmcli -m any -K 2>/dev/null |grep -Eq 'generic.state-failed-reason[[:space:]]+: sim-missing|generic.state[[:space:]]+: (registered|connected)'; do
+  i=$((i+1)); [ "$i" -lt 23 ] || exit 0; sleep 2
+done
+i=0
+until [ -c /dev/wwan0qmi0 ] && slot_ready; do
+  i=$((i+1)); [ "$i" -lt 12 ] || exit 0; sleep 1
+done
+# Some warm boots leave DMS in shutting-down while UIM is already ready.
+# Only during boot, after two confirmed SIM-missing / error 37 readings.
+boot_dms_stale() {
+  test "$(cut -d. -f1 /proc/uptime)" -lt 170 || return 1
+  case "$(systemctl is-system-running 2>/dev/null || :)" in initializing|starting|running|degraded) ;; *) return 1;; esac
+  mmcli -m any -K 2>/dev/null | grep -Eq 'generic.state-failed-reason[[:space:]]+: sim-missing' || return 1
+  q --dms-get-operating-mode 2>/dev/null | grep -q "Mode: 'shutting-down'" || return 1
+  slot_ready && pin_stuck
+}
+if boot_dms_stale; then
+  sleep 3
+  if boot_dms_stale; then
+    echo 'Boot: clearing stale DMS shutdown state before SIM recovery.'
+    q --dms-set-operating-mode=online >/dev/null || exit 1
+    sleep 2
+  fi
+fi
+recoverable && pin_stuck || exit 0
+sleep 2
+recoverable && slot_ready && pin_stuck || exit 0
+touch /run/ufi-sim-retried
+echo 'USIM ready, DMS error 37 confirmed twice. Restarting slot 1 once.'
+power_on() { q --uim-sim-power-on=1 >/dev/null 2>&1; }
+trap 'power_on || true' EXIT
+trap 'exit 1' HUP INT TERM
+q --uim-sim-power-off=1 >/dev/null
+sleep 2
+power_on
+trap - EXIT HUP INT TERM
+i=0
+until slot_ready && q --dms-uim-get-pin-status >/dev/null 2>&1; do
+  i=$((i+1)); [ "$i" -lt 14 ] || { echo 'DMS status not ready'; exit 1; }; sleep 1
+done
+echo 'USIM and DMS PIN queries ready.'
+systemctl --no-block try-restart ModemManager.service

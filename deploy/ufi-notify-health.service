@@ -1,0 +1,26 @@
+[Unit]
+Description=UFI gateway health log
+After=network-online.target
+Wants=network-online.target
+[Service]
+ExecStart=/usr/local/bin/ufi-notify health
+Environment=GOMAXPROCS=1
+Environment=GOMEMLIMIT=16MiB
+DynamicUser=yes
+StateDirectory=ufi-notify-health
+StateDirectoryMode=0700
+LoadCredential=config:/etc/ufi-notify/config.json
+LoadCredential=ca.pem:/etc/ufi-notify/ca.pem
+UMask=0077
+Restart=on-failure
+RestartSec=15s
+ProtectSystem=strict
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectHome=yes
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+IPAddressDeny=any
+IPAddressAllow=localhost
+[Install]
+WantedBy=multi-user.target

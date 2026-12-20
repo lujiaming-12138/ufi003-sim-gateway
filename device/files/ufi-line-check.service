@@ -1,0 +1,7 @@
+[Unit]
+Description=Check local SIM identity on a registered idle modem
+After=ufi-sim-ready.service
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/ufi-line-check
+TimeoutStartSec=100

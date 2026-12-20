@@ -15,3 +15,26 @@
 **/.git/
 
 !LICENSE
+!notify/*.go
+!notify/go.mod
+!notify/go.sum
+!deploy/config.example.json
+!deploy/install.sh
+!deploy/ufi-notify@.service
+!deploy/ufi-notify-health.service
+!device/test-line.py
+!device/files/ufi-sim-ready
+!device/files/ufi-sim-ready.service
+!device/files/ufi-line-check
+!device/files/ufi-line-check.service
+!device/files/ufi-line-check.timer
+!device/files/*.conf
+!device/pcm/arecord-voice
+!device/pcm/aplay-voice
+!device/pcm/latency.conf
+!patches/airsimhub/inbox.patch
+!patches/airsimhub/COPYING
+!patches/airsimhub/README.md
+
+!.gitattributes
+!patches/airsimhub/*.patch
